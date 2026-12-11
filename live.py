@@ -384,6 +384,7 @@ def main():
     last_think = 0.0
     expected = None
     last_action = 0
+    stalled = 0
     trail = [room.pose.tolist()]
     history = []
     all_actions_oh = torch.eye(len(A), device=a.device)
@@ -459,7 +460,7 @@ def main():
 
     @torch.no_grad()
     def vote_action(thought):
-        prompt = ("I am exploring a gallery. My latest thought: " + thought +
+        prompt = ("I am drifting through an open landscape. My latest thought: " + thought +
                   "\nI can keep exploring, paint a new picture, or repaint the picture in front of me. "
                   "I choose one action: ")
         scores = []
@@ -513,7 +514,7 @@ def main():
                 command = ""
                 ready = time.monotonic()-last_paint >= a.paint_cooldown
                 vote = vote_action(thought) if auto_paint and mode != "zero" else {}
-                lift = {k: math.log(max(v,1e-8)/max(vote_mean.get(k,v),1e-8)) for k,v in vote.items()}
+                lift = {k: (math.log(max(v,1e-6)/max(1-v,1e-6))-math.log(max(vote_mean.get(k,v),1e-6)/max(1-vote_mean.get(k,v),1e-6))) for k,v in vote.items()}
                 for k,vote_p in vote.items():
                     vote_mean[k] = .95*vote_mean.get(k,vote_p)+.05*vote_p
                 if request:
@@ -522,14 +523,14 @@ def main():
                     command = ""
                 elif not command and vote:
                     winner = max(lift,key=lift.get)
-                    if ready and winner != "explore" and lift[winner] > .25: command = "/"+winner
+                    if ready and winner != "explore" and lift[winner] > .35: command = "/"+winner
                 with lock:
                     state["vote"] = vote
                     state["vote_lift"] = lift
                     if command:
                         state["paint_status"] = ("Zero mode: painting disabled" if mode=="zero" else
                             "Cooldown" if not ready else "Selecting canvas")
-                if command and mode != "zero" and ready:
+                if command and mode != "zero" and (ready or request):
                     x,z,y=room.pose
                     visible=[]
                     for i,(X,Z,_) in enumerate(room.objects):
@@ -611,6 +612,18 @@ def main():
                     if not room.valid_pose(candidate) and not np.allclose(candidate[:2],room.pose[:2]):
                         scores[k]=-1e9
                 j = int(scores.argmax())
+                valid_moves = [k for k in (1,5,6,2,3,4) if float(scores[k]) > -1e8]
+                spread = max((float((next_views[k]-next_views[0]).norm()) for k in valid_moves), default=0.)
+                if mode != "zero" and valid_moves:
+                    if spread < 1e-3:
+                        forward = [k for k in (1,5,6) if k in valid_moves]
+                        choices = forward or valid_moves
+                        j = last_action if last_action in choices and random.random()<.85 else random.choice(choices)
+                    elif stalled >= 12:
+                        # Occasional exploration reflex, not semantic steering.
+                        choices = [k for k in (1,5,6,2) if k in valid_moves] or valid_moves
+                        j = max(choices,key=lambda k:float(scores[k]))
+                stalled = stalled+1 if j in (0,3,4) else 0
                 expected = v + pred_deltas[j]
 
             prev_pose = room.pose.copy()
