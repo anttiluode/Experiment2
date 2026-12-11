@@ -1,5 +1,7 @@
 # Experiment2 — a self-created gallery
 
+![pic](painter.png)
+
 An open spatial world with Qwen3, DeiT and SDXL-Turbo. Derived from Experiment. The creature can leave the ring, return, or change its visual environment.
 
 ## Run
