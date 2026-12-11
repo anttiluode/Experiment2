@@ -60,9 +60,25 @@ class Room:
         x,z=pose[:2]
         return all((x-X)**2+(z-Z)**2 >= .85**2 for X,Z,_ in self.objects)
 
+    def can_move(self, candidate):
+        # Permit escape from legacy overlapping canvases, but never deepen overlap.
+        for X,Z,_ in self.objects:
+            old=(self.pose[0]-X)**2+(self.pose[1]-Z)**2
+            new=(candidate[0]-X)**2+(candidate[1]-Z)**2
+            if new < .85**2 and new < old-1e-9: return False
+            if new < .85**2 and old >= .85**2: return False
+        return True
+
+    def spawn(self):
+        for radius in np.arange(0,100,.5):
+            for angle in np.linspace(0,2*math.pi,32,endpoint=False):
+                pose=np.array([radius*math.sin(angle),radius*math.cos(angle),angle])
+                if self.valid_pose(pose): return pose
+        raise RuntimeError("No safe spawn found")
+
     def move(self, a):
         candidate=self.step_pose(self.pose,a)
-        if self.valid_pose(candidate) or np.allclose(candidate[:2],self.pose[:2]):
+        if self.can_move(candidate):
             self.pose=candidate
 
     def frame(self, pose=None):
@@ -310,6 +326,8 @@ def main():
         vote_lift={},
         distance=0.0,
         auto_paint=True,
+        intention='roam',
+        intention_request='',
         frame="",
         thought="",
         seeing=[],
@@ -359,6 +377,8 @@ def main():
                         state["paused"] = bool(d["paused"])
                     if d.get("paint") in ("paint", "repaint"):
                         state["paint_request"] = d["paint"]
+                    if d.get("intention") in ("stay","roam"):
+                        state["intention_request"]=d["intention"]
                     if "auto_paint" in d:
                         state["auto_paint"] = bool(d["auto_paint"])
                     if "nudge" in d:
@@ -376,7 +396,8 @@ def main():
     print("Open http://127.0.0.1:" + str(a.port), flush=True)
 
     # 4. Two-speed embodied loop
-    room.pose = np.zeros(3)
+    room.pose = room.spawn()
+    intention = 'roam'
     fatigue = torch.zeros_like(center)
     goal = torch.zeros_like(center)
     previous_mode = None
@@ -384,7 +405,6 @@ def main():
     last_think = 0.0
     expected = None
     last_action = 0
-    stalled = 0
     trail = [room.pose.tolist()]
     history = []
     all_actions_oh = torch.eye(len(A), device=a.device)
@@ -459,12 +479,12 @@ def main():
         return unit(g), thought, seeing, effect, gist
 
     @torch.no_grad()
-    def vote_action(thought):
+    def vote_action(thought, intention):
         prompt = ("I am drifting through an open landscape. My latest thought: " + thought +
-                  "\nI can keep exploring, paint a new picture, or repaint the picture in front of me. "
+                  f"\nMy current intention is {intention}. I can stay here, roam elsewhere, paint a new picture, or repaint the picture in front of me. "
                   "I choose one action: ")
         scores = []
-        for option in ("explore", "paint", "repaint"):
+        for option in ("stay", "roam", "paint", "repaint"):
             prefix = brain.tok.encode(prompt.rstrip(), add_special_tokens=False)
             ids = brain.tok.encode(prompt.rstrip()+" "+option, add_special_tokens=False)
             # Score continuation tokens, including any boundary retokenization.
@@ -476,7 +496,7 @@ def main():
             lp = logits[k-1:-1].log_softmax(-1)
             scores.append(float(lp.gather(1,t[0,k:,None]).mean()))
         probs = torch.tensor(scores).softmax(0).tolist()
-        return dict(zip(("explore","paint","repaint"),probs))
+        return dict(zip(("stay","roam","paint","repaint"),probs))
 
     try:
         while True:
@@ -487,11 +507,14 @@ def main():
                 nudge = state["nudge"]
                 request = state["paint_request"]
                 auto_paint = state["auto_paint"]
+                intent_request = state["intention_request"]
+                if not paused: state["intention_request"]=""
                 if not paused: state["paint_request"] = ""
             if paused:
                 time.sleep(0.15)
                 continue
 
+            if intent_request: intention=intent_request
             im = room.frame()
             v = eye.encode(im)
             error = 0.0 if expected is None else float((v - expected).norm())
@@ -513,17 +536,19 @@ def main():
                 goal, thought, seeing, effect, gist = think(v, M, mode in ("blind", "zero"), nudge)
                 command = ""
                 ready = time.monotonic()-last_paint >= a.paint_cooldown
-                vote = vote_action(thought) if auto_paint and mode != "zero" else {}
+                vote = vote_action(thought, intention) if mode != "zero" else {}
                 lift = {k: (math.log(max(v,1e-6)/max(1-v,1e-6))-math.log(max(vote_mean.get(k,v),1e-6)/max(1-vote_mean.get(k,v),1e-6))) for k,v in vote.items()}
                 for k,vote_p in vote.items():
                     vote_mean[k] = .95*vote_mean.get(k,vote_p)+.05*vote_p
                 if request:
                     command = "/"+request
-                elif not auto_paint:
-                    command = ""
-                elif not command and vote:
+                elif vote and not intent_request:
                     winner = max(lift,key=lift.get)
-                    if ready and winner != "explore" and lift[winner] > .35: command = "/"+winner
+                    if lift[winner] > .35:
+                        if winner in ("stay","roam"):
+                            intention=winner
+                        elif auto_paint and ready:
+                            command="/"+winner
                 with lock:
                     state["vote"] = vote
                     state["vote_lift"] = lift
@@ -609,21 +634,23 @@ def main():
                         scores[OPPOSITE[last_action]] -= 0.015
                 for k in range(1,len(A)):
                     candidate=room.step_pose(room.pose,A[k])
-                    if not room.valid_pose(candidate) and not np.allclose(candidate[:2],room.pose[:2]):
+                    if not room.can_move(candidate):
                         scores[k]=-1e9
+                if mode != "zero":
+                    if intention=="stay":
+                        for k in (1,2,5,6): scores[k]=-1e9
+                        scores[0]+=.025
+                    else:
+                        for k in (1,5,6):
+                            if scores[k]>-1e8: scores[k]+=.06
+                        scores[0]-=.03
                 j = int(scores.argmax())
-                valid_moves = [k for k in (1,5,6,2,3,4) if float(scores[k]) > -1e8]
-                spread = max((float((next_views[k]-next_views[0]).norm()) for k in valid_moves), default=0.)
-                if mode != "zero" and valid_moves:
-                    if spread < 1e-3:
-                        forward = [k for k in (1,5,6) if k in valid_moves]
-                        choices = forward or valid_moves
-                        j = last_action if last_action in choices and random.random()<.85 else random.choice(choices)
-                    elif stalled >= 12:
-                        # Occasional exploration reflex, not semantic steering.
-                        choices = [k for k in (1,5,6,2) if k in valid_moves] or valid_moves
-                        j = max(choices,key=lambda k:float(scores[k]))
-                stalled = stalled+1 if j in (0,3,4) else 0
+                valid_moves=[k for k in (1,5,6,2,3,4) if float(scores[k])>-1e8]
+                spread=max((float((next_views[k]-next_views[0]).norm()) for k in valid_moves),default=0.)
+                if mode!="zero" and intention=="roam" and valid_moves and spread<1e-3:
+                    forward=[k for k in (1,5,6) if k in valid_moves]
+                    choices=forward or valid_moves
+                    j=1 if 1 in choices and random.random()<.85 else random.choice(choices)
                 expected = v + pred_deltas[j]
 
             prev_pose = room.pose.copy()
@@ -638,6 +665,7 @@ def main():
                     frame=jpg(room.frame()),
                     trail=trail,
                     action=NAMES[j],
+                    intention=intention,
                     distance=float(np.linalg.norm(room.pose[:2])),
                     error=error,
                     scores=[round(float(x), 4) for x in scores.tolist()],
@@ -645,7 +673,7 @@ def main():
                 )
                 record = {
                     k: state[k]
-                    for k in ("mode", "step", "action", "error", "scores", "sensory_effect", "thought", "seeing")
+                    for k in ("mode", "step", "action", "intention", "vote", "vote_lift", "error", "scores", "sensory_effect", "thought", "seeing")
                 }
                 record["pose"] = room.pose.tolist()
 
