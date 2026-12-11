@@ -296,6 +296,10 @@ def main():
         fatigue=0.8,
         paused=False,
         nudge="",
+        paint_request="",
+        paint_status="Ready",
+        vote={},
+        auto_paint=True,
         frame="",
         thought="",
         seeing=[],
@@ -343,6 +347,10 @@ def main():
                         state["fatigue"] = max(0.0, min(2.0, float(d["fatigue"])))
                     if "paused" in d:
                         state["paused"] = bool(d["paused"])
+                    if d.get("paint") in ("paint", "repaint"):
+                        state["paint_request"] = d["paint"]
+                    if "auto_paint" in d:
+                        state["auto_paint"] = bool(d["auto_paint"])
                     if "nudge" in d:
                         state["nudge"] = str(d["nudge"]).strip()[:300]
                 self.send_response(204)
@@ -412,6 +420,7 @@ def main():
                     repetition_penalty=1.15,
                     pad_token_id=brain.tok.eos_token_id,
                     use_cache=False,
+                    attention_mask=torch.ones_like(ids_t),
                 )
                 if bad_ids:
                     gen_kw["bad_words_ids"] = bad_ids
@@ -438,6 +447,26 @@ def main():
         g = (unit(gist) - qm) @ M
         return unit(g), thought, seeing, effect, gist
 
+    @torch.no_grad()
+    def vote_action(thought):
+        prompt = ("I am exploring a gallery. My latest thought: " + thought +
+                  "\nI can keep exploring, paint a new picture, or repaint the picture in front of me. "
+                  "I choose one action: ")
+        scores = []
+        for option in ("explore", "paint", "repaint"):
+            prefix = brain.tok.encode(prompt.rstrip(), add_special_tokens=False)
+            ids = brain.tok.encode(prompt.rstrip()+" "+option, add_special_tokens=False)
+            # Score continuation tokens, including any boundary retokenization.
+            k = 0
+            while k < min(len(prefix),len(ids)) and prefix[k]==ids[k]:
+                k += 1
+            t = torch.tensor([ids],device=a.device)
+            logits = brain.model(input_ids=t,use_cache=False).logits[0].float()
+            lp = logits[k-1:-1].log_softmax(-1)
+            scores.append(float(lp.gather(1,t[0,k:,None]).mean()))
+        probs = torch.tensor(scores).softmax(0).tolist()
+        return dict(zip(("explore","paint","repaint"),probs))
+
     try:
         while True:
             with lock:
@@ -445,6 +474,9 @@ def main():
                 paused = state["paused"]
                 strength = state["fatigue"]
                 nudge = state["nudge"]
+                request = state["paint_request"]
+                auto_paint = state["auto_paint"]
+                if not paused: state["paint_request"] = ""
             if paused:
                 time.sleep(0.15)
                 continue
@@ -464,24 +496,41 @@ def main():
                 last_think = 0.0
                 previous_nudge = nudge
 
-            if time.monotonic() - last_think > 4.0:
+            if request or time.monotonic() - last_think > 4.0:
                 M = S if mode == "shuffled" else R
                 goal, thought, seeing, effect, gist = think(v, M, mode in ("blind", "zero"), nudge)
                 command = next((line.strip() for line in thought.splitlines() if line.strip() in ("/paint","/repaint")), "")
-                if command and mode != "zero" and time.monotonic()-last_paint >= a.paint_cooldown:
+                ready = time.monotonic()-last_paint >= a.paint_cooldown
+                vote = vote_action(thought) if auto_paint and ready and mode != "zero" else {}
+                if request:
+                    command = "/"+request
+                elif not auto_paint:
+                    command = ""
+                elif not command and vote:
+                    winner = max(vote,key=vote.get)
+                    if winner != "explore": command = "/"+winner
+                with lock:
+                    state["vote"] = vote
+                    if command:
+                        state["paint_status"] = ("Zero mode: painting disabled" if mode=="zero" else
+                            "Cooldown" if not ready else "Selecting canvas")
+                if command and mode != "zero" and ready:
                     x,z,y=room.pose
                     visible=[]
                     for i,(X,Z,_) in enumerate(room.objects):
                         dx,dz=X-x,Z-z
-                        u,v=math.cos(y)*dx-math.sin(y)*dz,math.sin(y)*dx+math.cos(y)*dz
-                        if v>.25 and abs(u/v)<.8: visible.append((abs(u/v),i))
+                        u,depth=math.cos(y)*dx-math.sin(y)*dz,math.sin(y)*dx+math.cos(y)*dz
+                        if depth>.25 and abs(u/depth)<.8: visible.append((abs(u/depth),i))
                     idx=min(visible)[1] if visible else None
                     if command=="/paint":
                         idx=len(room.objects) if len(room.objects)<len(photos)+10 else None
+                    if idx is None:
+                        with lock: state["paint_status"]="No available canvas"
                     if idx is not None:
                         last_paint=time.monotonic()
                         try:
-                            with lock: state["thought"]="Painting..."
+                            with lock: state["paint_status"]="Painting..."
+                            print("Painting",command,idx,flush=True)
                             picture=painter.paint(gist,mode=="shuffled",a.seed+paint_count)
                             paint_count+=1
                             picture.save(world / f"canvas_{idx}.png")
@@ -491,11 +540,17 @@ def main():
                             else:
                                 X,Z,_=room.objects[idx]; room.objects[idx]=(X,Z,picture)
                             (world/"positions.json").write_text(json.dumps([[X,Z] for X,Z,_ in room.objects]))
-                            with lock: state["objects"]=[[X,Z] for X,Z,_ in room.objects]
-                            with open(world/"paint.jsonl","a") as f: f.write(json.dumps(dict(command=command,canvas=idx,mode=mode,seed=a.seed+paint_count-1))+"\n")
+                            with lock:
+                                state["objects"]=[[X,Z] for X,Z,_ in room.objects]
+                                state["paint_status"]=f"Painted canvas {idx}"
+                                state["painting"]=jpg(picture)
+                            with open(world/"paint.jsonl","a") as f: f.write(json.dumps(dict(command=command,canvas=idx,mode=mode,source="manual" if request else "auto",vote=vote,seed=a.seed+paint_count-1))+"\n")
                             expected=None
+                            im=room.frame()
+                            v=eye.encode(im)
                         except Exception as exc:
                             print("Paint failed:",exc,flush=True)
+                            with lock: state["paint_status"]="Paint failed: "+str(exc)
                 if thought:
                     history.append(thought)
                     history = history[-3:]
