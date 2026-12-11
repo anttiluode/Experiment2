@@ -1,0 +1,5 @@
+torch
+transformers>=4.51,<5
+huggingface_hub
+numpy
+pillow
