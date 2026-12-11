@@ -1,0 +1,5 @@
+world/
+photos/
+__pycache__/
+*.jsonl
+*.pt
