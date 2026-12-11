@@ -56,8 +56,14 @@ class Room:
         z += math.cos(y) * float(a[0]) * 0.28
         return np.array([x, z, y])
 
+    def valid_pose(self, pose):
+        x,z=pose[:2]
+        return all((x-X)**2+(z-Z)**2 >= .85**2 for X,Z,_ in self.objects)
+
     def move(self, a):
-        self.pose = self.step_pose(self.pose, a)
+        candidate=self.step_pose(self.pose,a)
+        if self.valid_pose(candidate) or np.allclose(candidate[:2],self.pose[:2]):
+            self.pose=candidate
 
     def frame(self, pose=None):
         pose = self.pose if pose is None else pose
@@ -175,6 +181,7 @@ def main():
     p.add_argument("--lookahead", choices=("exact", "learned"), default="exact")
     p.add_argument("--eye_gain", type=float, default=0.12)
     p.add_argument("--world", default="world")
+    p.add_argument("--max_canvases", type=int, default=100)
     p.add_argument("--paint_cooldown", type=float, default=60)
     a = p.parse_args()
 
@@ -287,7 +294,8 @@ def main():
     painter = Painter(brain, words, a.device)
     metrics["sdxl_alignment"] = painter.metrics
     last_paint = -1e9
-    paint_count = 0
+    paint_count = sum(1 for _ in (world/"paint.jsonl").open(encoding="utf8")) if (world/"paint.jsonl").exists() else 0
+    vote_mean = {}
 
     # 3. Local web server
     lock = threading.Lock()
@@ -299,6 +307,8 @@ def main():
         paint_request="",
         paint_status="Ready",
         vote={},
+        vote_lift={},
+        distance=0.0,
         auto_paint=True,
         frame="",
         thought="",
@@ -385,7 +395,7 @@ def main():
         return [brain.reader.words[int(i)] for i in torch.topk(z, k)[1]]
 
     def think(v, M, blind, nudge):
-        opener = "I am exploring a gallery. I can leave pictures alone or change the picture I face by writing /repaint on its own line. I may also write /paint on its own line to create a new picture nearby. I do not have to paint. My next thought:"
+        opener = "I am drifting through an open space, letting whatever catches my eye shape my next thought:"
         tail = " ".join(history[-2:])
         prompt = opener + (" " + tail if tail else "")
         nudge_prefix_len = len(brain.tok.encode(prompt, add_special_tokens=False))
@@ -491,6 +501,7 @@ def main():
                 last_think = 0.0
                 last_action = 0
                 previous_mode = mode
+                vote_mean.clear()
 
             if nudge != previous_nudge:
                 last_think = 0.0
@@ -499,18 +510,22 @@ def main():
             if request or time.monotonic() - last_think > 4.0:
                 M = S if mode == "shuffled" else R
                 goal, thought, seeing, effect, gist = think(v, M, mode in ("blind", "zero"), nudge)
-                command = next((line.strip() for line in thought.splitlines() if line.strip() in ("/paint","/repaint")), "")
+                command = ""
                 ready = time.monotonic()-last_paint >= a.paint_cooldown
-                vote = vote_action(thought) if auto_paint and ready and mode != "zero" else {}
+                vote = vote_action(thought) if auto_paint and mode != "zero" else {}
+                lift = {k: math.log(max(v,1e-8)/max(vote_mean.get(k,v),1e-8)) for k,v in vote.items()}
+                for k,vote_p in vote.items():
+                    vote_mean[k] = .95*vote_mean.get(k,vote_p)+.05*vote_p
                 if request:
                     command = "/"+request
                 elif not auto_paint:
                     command = ""
                 elif not command and vote:
-                    winner = max(vote,key=vote.get)
-                    if winner != "explore": command = "/"+winner
+                    winner = max(lift,key=lift.get)
+                    if ready and winner != "explore" and lift[winner] > .25: command = "/"+winner
                 with lock:
                     state["vote"] = vote
+                    state["vote_lift"] = lift
                     if command:
                         state["paint_status"] = ("Zero mode: painting disabled" if mode=="zero" else
                             "Cooldown" if not ready else "Selecting canvas")
@@ -523,7 +538,15 @@ def main():
                         if depth>.25 and abs(u/depth)<.8: visible.append((abs(u/depth),i))
                     idx=min(visible)[1] if visible else None
                     if command=="/paint":
-                        idx=len(room.objects) if len(room.objects)<len(photos)+10 else None
+                        idx=len(room.objects) if len(room.objects)<len(photos)+a.max_canvases else None
+                    if command=="/paint" and idx is not None:
+                        placement=None
+                        for distance in (2.,3.,4.,5.):
+                            X,Z=x+distance*math.sin(y),z+distance*math.cos(y)
+                            if all((X-P)**2+(Z-Q)**2>=1.7**2 for P,Q,_ in room.objects):
+                                placement=(X,Z)
+                                break
+                        if placement is None: idx=None
                     if idx is None:
                         with lock: state["paint_status"]="No available canvas"
                     if idx is not None:
@@ -535,7 +558,7 @@ def main():
                             paint_count+=1
                             picture.save(world / f"canvas_{idx}.png")
                             if idx==len(room.objects):
-                                X,Z=x+2*math.sin(y),z+2*math.cos(y)
+                                X,Z=placement
                                 room.objects.append((X,Z,picture))
                             else:
                                 X,Z,_=room.objects[idx]; room.objects[idx]=(X,Z,picture)
@@ -583,6 +606,10 @@ def main():
                     scores = unit(next_views - center) @ target
                     if last_action in OPPOSITE:
                         scores[OPPOSITE[last_action]] -= 0.015
+                for k in range(1,len(A)):
+                    candidate=room.step_pose(room.pose,A[k])
+                    if not room.valid_pose(candidate) and not np.allclose(candidate[:2],room.pose[:2]):
+                        scores[k]=-1e9
                 j = int(scores.argmax())
                 expected = v + pred_deltas[j]
 
@@ -598,6 +625,7 @@ def main():
                     frame=jpg(room.frame()),
                     trail=trail,
                     action=NAMES[j],
+                    distance=float(np.linalg.norm(room.pose[:2])),
                     error=error,
                     scores=[round(float(x), 4) for x in scores.tolist()],
                     step=state["step"] + 1,
