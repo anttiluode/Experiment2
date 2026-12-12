@@ -1,5 +1,7 @@
 # Experiment2 — a self-created gallery
 
+Edit: Chat insta was taking shortcuts. Astra 6.3 is fixing them in Experiment4
+
 ![pic](painter.png)
 
 An open spatial world with Qwen3, DeiT and SDXL-Turbo. Derived from Experiment. The creature can leave the ring, return, or change its visual environment.
